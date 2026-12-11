@@ -172,12 +172,20 @@ Pages that inject containers after load can call `window.RsaSignup.init()`; alre
 ### Host gate (v1.4.0)
 
 `rsa-analytics.js` skips GA4 on empty hostnames, `file:` URLs, `localhost` and
-`*.localhost`, `127.0.0.0/8`, `0.0.0.0`, `::1` / `[::1]`, `*.local`, private IPv4
-networks (`10/8`, `172.16/12`, `192.168/16`), and Netlify hosts containing `--`
+`*.localhost`, `127.0.0.0/8`, all of `0.0.0.0/8`, `*.local`, private IPv4
+networks (`10/8`, `172.16/12`, `192.168/16`), IPv6 loopback (`::1`), unspecified
+(`::`), link-local (`fe80::/10`), unique-local (`fc00::/7`), IPv4-mapped IPv6
+addresses whose IPv4 part matches those IPv4 deny rules, and Netlify hosts containing `--`
 before `.netlify.app` (deploy previews and branch deploys). The exported pure
 helper `isAnalyticsHost(hostname, protocol)` checks these rules. Host matching is
 case-insensitive and ignores a trailing DNS dot. All other hosts are eligible,
-including production `<site>.netlify.app` domains; no production allow-list is required.
+including production `<site>.netlify.app` domains. IPv6 accepts compressed and
+expanded spellings, with or without brackets, and ignores zone IDs (`%eth0`).
+Public IPv6, including documentation addresses such as `2001:db8::1`, stays eligible.
+
+Unknown hosts **fail open by design**: any host not in the deny rules is treated as production,
+because production domains need no configuration. Sites that want a strict allow-list
+should set `data-ga-hosts` as described below.
 
 Optionally restrict eligible hosts with a comma-separated `data-ga-hosts` attribute:
 
@@ -195,6 +203,32 @@ no `gtag.js`, and writes no consent cookie, including after UI interactions. It
 logs one `console.info` line: `rsa-analytics: GA4 skipped on <host> (not a production host)`.
 The banner still follows the existing time-zone and stored-choice rules; Accept,
 Decline, Escape, and the opt-out toast remain available for previewing the UI.
+
+#### Manual Host gate checks
+
+1. From the repository root, run `python -m http.server 8000 --bind 127.0.0.1`
+   or `npx serve -l 8000`. Open `http://localhost:8000/test/demo.html`.
+2. Open browser DevTools. In Console, enable Info messages; in Network, disable
+   cache and filter for `gtag/js`. Clear both panels and reload. Expect exactly
+   `rsa-analytics: GA4 skipped on localhost (not a production host)` and no
+   `gtag/js` request. The banner can still appear in a European time zone.
+3. In `test/demo.html`, add `data-ga-hosts="localhost"` to the existing analytics
+   script tag, save, and reload. Expect the same skip line and no request: the
+   allow-list cannot override a denied host.
+4. To exercise an eligible hostname while serving the same local files, temporarily
+   add `127.0.0.1 sitekit.example` to your hosts file (on Windows, edit
+   `C:\Windows\System32\drivers\etc\hosts` as administrator; on macOS/Linux,
+   `/etc/hosts`). Open `http://sitekit.example:8000/test/demo.html`.
+5. Replace the attribute with `data-ga-hosts="other.example"`, save, clear the
+   DevTools panels, and reload. Expect
+   `rsa-analytics: GA4 skipped on sitekit.example (not a production host)` and no
+   `gtag/js` request. Replace it with `data-ga-hosts="sitekit.example"`, save,
+   clear the panels, and reload. Expect a request to
+   `https://www.googletagmanager.com/gtag/js?id=G-DUMMY12345` and no skip line.
+   The demo uses a dummy measurement ID; request insertion is the check.
+6. Remove `data-ga-hosts` and reload the alias: it remains eligible without
+   configuration. Remove the temporary hosts-file entry, restore the demo script
+   tag, and stop the server with Ctrl+C.
 
 ---
 

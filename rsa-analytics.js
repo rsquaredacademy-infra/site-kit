@@ -15,6 +15,40 @@ const EEA_REGIONS = [
   'SI', 'SK'
 ];
 
+// Shared by dotted IPv4 hosts and IPv4-mapped IPv6 addresses.
+function isLocalIPv4(a, b) {
+  return a === 0 || a === 127 || a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+// Expand valid IPv6 spellings into eight words; leave unknown inputs fail-open.
+function parseIPv6Host(host) {
+  let address = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  address = address.split('%')[0];
+  if (!address.includes(':')) return null;
+
+  // Convert an embedded dotted IPv4 tail before expanding zero compression.
+  if (address.includes('.')) {
+    const lastColon = address.lastIndexOf(':');
+    const tail = address.slice(lastColon + 1);
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return null;
+    const octets = tail.split('.').map(Number);
+    if (octets.some(octet => octet > 255)) return null;
+    address = address.slice(0, lastColon + 1) +
+      (octets[0] * 256 + octets[1]).toString(16) + ':' +
+      (octets[2] * 256 + octets[3]).toString(16);
+  }
+
+  const halves = address.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves[1] ? halves[1].split(':') : [];
+  const count = left.length + right.length;
+  if (halves.length === 1 ? count !== 8 : count >= 8) return null;
+  if ([...left, ...right].some(word => !/^[0-9a-f]{1,4}$/.test(word))) return null;
+  return [...left, ...Array(8 - count).fill('0'), ...right].map(word => parseInt(word, 16));
+}
+
 /**
  * Excludes local, private-network and Netlify preview hosts from analytics.
  * All other hosts are eligible; callers can further restrict with data-ga-hosts.
@@ -28,17 +62,24 @@ function isAnalyticsHost(hostname, protocol) {
   const host = hostname.trim().toLowerCase().replace(/\.$/, '');
   if (
     !host || host === 'localhost' || host.endsWith('.localhost') ||
-    host.endsWith('.local') || host === '::1' || host === '[::1]'
+    host.endsWith('.local')
   ) return false;
+
+  const words = parseIPv6Host(host);
+  if (words) {
+    if (
+      (words.slice(0, 7).every(word => word === 0) && words[7] <= 1) ||
+      (words[0] & 0xffc0) === 0xfe80 || (words[0] & 0xfe00) === 0xfc00
+    ) return false;
+    if (words.slice(0, 5).every(word => word === 0) && words[5] === 0xffff) {
+      return !isLocalIPv4(words[6] >> 8, words[6] & 255);
+    }
+  }
 
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
     const octets = host.split('.').map(Number);
     if (octets.every(octet => octet <= 255)) {
-      const [a, b] = octets;
-      if (
-        host === '0.0.0.0' || a === 127 || a === 10 ||
-        (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
-      ) return false;
+      if (isLocalIPv4(octets[0], octets[1])) return false;
     }
   }
 

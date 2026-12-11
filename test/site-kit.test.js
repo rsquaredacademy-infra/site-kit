@@ -15,6 +15,7 @@ const {
 const blockedAnalyticsHosts = [
   'localhost', 'app.localhost', 'deep.app.localhost', 'LOCALHOST', 'localhost.',
   '127.0.0.0', '127.0.0.1', '127.42.10.8', '127.255.255.255', '0.0.0.0',
+  '0.0.0.1', '0.1.2.3', '0.255.255.255',
   '::1', '[::1]', 'printer.local', 'deep.app.local', 'APP.LOCAL.',
   '10.0.0.0', '10.255.255.255', '172.16.0.0', '172.31.255.255',
   '192.168.0.0', '192.168.0.106', '192.168.255.255',
@@ -28,11 +29,39 @@ const allowedAnalyticsHosts = [
   'example.org', 'WWW.EXAMPLE.ORG.', 'academy.netlify.app', 'netlify.app',
   'academy-site.netlify.app', 'feature--academy.example.org',
   'feature--academy.netlify.app.example.org', 'notlocalhost', 'localhost.com',
-  'app.local.example.org', 'local', '126.255.255.255', '128.0.0.0', '0.0.0.1',
+  'app.local.example.org', 'local', '126.255.255.255', '128.0.0.0', '1.0.0.0',
   '9.255.255.255', '11.0.0.0', '172.15.255.255', '172.32.0.0',
   '192.167.255.255', '192.169.0.0', '8.8.8.8', '2001:db8::1', '[2001:db8::1]'
 ];
 const analyticsSource = readFileSync(require.resolve('../rsa-analytics.js'), 'utf8');
+
+// Every address is exercised as a hostname, including URL-style brackets and zones.
+const blockedIPv6Addresses = [
+  '::1', '0::1', '0:0:0:0:0:0:0:1', '0000:0000:0000:0000:0000:0000:0000:0001',
+  '::0.0.0.1', '::', '0:0:0:0:0:0:0:0', '::0.0.0.0',
+  'fe80::', 'fe80::1', 'febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff',
+  'fc00::', 'fc12::1', 'fd00::1', 'fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'
+];
+const mappedPrivateIPv4 = [
+  '0.0.0.0', '0.1.2.3', '0.255.255.255', '127.0.0.1', '127.255.255.255',
+  '10.0.0.0', '10.255.255.255', '172.16.0.0', '172.31.255.255',
+  '192.168.0.0', '192.168.255.255'
+];
+for (const ipv4 of mappedPrivateIPv4) {
+  const [a, b, c, d] = ipv4.split('.').map(Number);
+  const tail = `${(a * 256 + b).toString(16)}:${(c * 256 + d).toString(16)}`;
+  blockedIPv6Addresses.push(`::ffff:${ipv4}`, `::ffff:${tail}`,
+    `0:0:0:0:0:ffff:${ipv4}`, `0000:0000:0000:0000:0000:FFFF:${tail}`);
+}
+const publicIPv6Addresses = [
+  '2001:db8::1', '2001:0db8:0000:0000:0000:0000:0000:0001', '2606:4700::1',
+  'fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff', 'fec0::1', 'fbff::1', 'fe00::1',
+  '::2', '::fffe:7f00:1', '::1:ffff:7f00:1',
+  '::ffff:1.0.0.0', '::ffff:8.8.8.8', '::ffff:808:808',
+  '::ffff:9.255.255.255', '::ffff:b00:0', '::ffff:126.255.255.255',
+  '::ffff:8000:0', '::ffff:172.15.255.255', '::ffff:ac20:0',
+  '::ffff:192.167.255.255', '::ffff:c0a9:0'
+];
 
 // A dependency-free browser fixture: record script insertion, GA commands,
 // cookie writes and the existing UI's event handlers without making requests.
@@ -105,6 +134,30 @@ function assertAnalyticsSkipped(browser, hostname) {
 }
 
 describe('Analytics host gate', () => {
+  for (const [addresses, allowed] of [[blockedIPv6Addresses, false], [publicIPv6Addresses, true]]) {
+    for (const address of addresses) {
+      test(`${allowed ? 'allows public' : 'blocks local/private'} IPv6 ${address} in all host forms`, () => {
+        for (const spelling of [address, address.toUpperCase()]) {
+          for (const zone of ['', '%eth0']) {
+            for (const hostname of [`${spelling}${zone}`, `[${spelling}${zone}]`]) {
+              for (const protocol of ['http:', 'https:']) {
+                assert.strictEqual(isAnalyticsHost(hostname, protocol), allowed, hostname);
+                const browser = loadAnalytics({ hostname, protocol });
+                if (allowed) {
+                  assert.strictEqual(browser.scripts.length, 1, hostname);
+                  assert.deepStrictEqual(browser.info, []);
+                } else {
+                  assertAnalyticsSkipped(browser, hostname);
+                  // Even an explicit allow-list cannot enable a denied IPv6 host.
+                  assertAnalyticsSkipped(loadAnalytics({ hostname, protocol, hosts: hostname }), hostname);
+                }
+              }
+            }
+          }
+        }
+      });
+    }
+  }
   for (const hostname of blockedAnalyticsHosts) {
     test(`blocks ${JSON.stringify(hostname)} on HTTP and HTTPS`, () => {
       for (const protocol of ['http:', 'https:']) {
@@ -129,6 +182,14 @@ describe('Analytics host gate', () => {
       }
     });
   }
+  test('unknown and malformed address-like hosts retain fail-open behavior', () => {
+    for (const hostname of ['intranet', 'staging.example.org', 'fc00.example.org',
+      'fe80.example.org', '[fc00::1', 'fc00::1]', 'fc00:::1',
+      'fc00:0:0:0:0:0:0:0:1', 'fc00:0:0:0:0:0:1',
+      '::ffff:999.1.1.1', '::ffff:7f00:1:2']) {
+      assert.strictEqual(isAnalyticsHost(hostname, 'https:'), true, hostname);
+    }
+  });
   test('blocks file: even with a public hostname', () => {
     for (const hostname of ['', 'www.rsquaredacademy.com']) {
       assert.strictEqual(isAnalyticsHost(hostname, 'file:'), false);
@@ -225,6 +286,29 @@ describe('Analytics host gate', () => {
       formatConsentCookie('denied', 'www.rsquaredacademy.com', true)
     ]);
     assert.strictEqual(browser.window.dataLayer.at(-1)[2].analytics_storage, 'denied');
+  });
+});
+
+describe('Host gate documentation', () => {
+  for (const file of ['README.md', 'test/demo.html']) {
+    test(`${file} provides reproducible Host gate manual checks`, () => {
+      const content = readFileSync(require.resolve(`../${file}`), 'utf8');
+      for (const step of ['Host gate', 'npx serve -l 8000',
+        'python -m http.server 8000', 'http://localhost:8000/test/demo.html',
+        'rsa-analytics: GA4 skipped on localhost (not a production host)',
+        'gtag/js', 'data-ga-hosts="localhost"', '127.0.0.1 sitekit.example',
+        'http://sitekit.example:8000/test/demo.html', 'data-ga-hosts="other.example"',
+        'data-ga-hosts="sitekit.example"']) {
+        assert.ok(content.includes(step), `${file} missing manual step: ${step}`);
+      }
+    });
+  }
+  test('README explains unknown hosts fail open by design and the strict allow-list option', () => {
+    const readme = readFileSync(require.resolve('../README.md'), 'utf8');
+    assert.ok(/Unknown hosts \*\*fail open by design\*\*/.test(readme), 'missing fail-open policy');
+    assert.ok(/any host not in the deny rules is treated as production/.test(readme), 'missing unknown-host rule');
+    assert.ok(/production domains need no configuration/.test(readme), 'missing policy rationale');
+    assert.ok(/strict allow-list[^.]*`data-ga-hosts`/.test(readme), 'missing strict allow-list option');
   });
 });
 
