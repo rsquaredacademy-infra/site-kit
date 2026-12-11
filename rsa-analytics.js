@@ -1,6 +1,6 @@
 /**
  * Rsquared Academy Site-Kit — Analytics & Consent (Phase A)
- * Version: v1.2.0
+ * Version: v1.4.0
  *
  * Provides Google Analytics 4 integration with Consent Mode v2,
  * region-based consent banner for EEA/UK/CH visitors, cross-subdomain
@@ -14,6 +14,78 @@ const EEA_REGIONS = [
   'LT', 'LU', 'LV', 'MT', 'NL', 'NO', 'PL', 'PT', 'RO', 'SE',
   'SI', 'SK'
 ];
+
+// Shared by dotted IPv4 hosts and IPv4-mapped IPv6 addresses.
+function isLocalIPv4(a, b) {
+  return a === 0 || a === 127 || a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+// Expand valid IPv6 spellings into eight words; leave unknown inputs fail-open.
+function parseIPv6Host(host) {
+  let address = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  address = address.split('%')[0];
+  if (!address.includes(':')) return null;
+
+  // Convert an embedded dotted IPv4 tail before expanding zero compression.
+  if (address.includes('.')) {
+    const lastColon = address.lastIndexOf(':');
+    const tail = address.slice(lastColon + 1);
+    if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(tail)) return null;
+    const octets = tail.split('.').map(Number);
+    if (octets.some(octet => octet > 255)) return null;
+    address = address.slice(0, lastColon + 1) +
+      (octets[0] * 256 + octets[1]).toString(16) + ':' +
+      (octets[2] * 256 + octets[3]).toString(16);
+  }
+
+  const halves = address.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves[1] ? halves[1].split(':') : [];
+  const count = left.length + right.length;
+  if (halves.length === 1 ? count !== 8 : count >= 8) return null;
+  if ([...left, ...right].some(word => !/^[0-9a-f]{1,4}$/.test(word))) return null;
+  return [...left, ...Array(8 - count).fill('0'), ...right].map(word => parseInt(word, 16));
+}
+
+/**
+ * Excludes local, private-network and Netlify preview hosts from analytics.
+ * All other hosts are eligible; callers can further restrict with data-ga-hosts.
+ *
+ * @param {string} hostname
+ * @param {string} protocol
+ * @returns {boolean}
+ */
+function isAnalyticsHost(hostname, protocol) {
+  if (protocol === 'file:' || typeof hostname !== 'string') return false;
+  const host = hostname.trim().toLowerCase().replace(/\.$/, '');
+  if (
+    !host || host === 'localhost' || host.endsWith('.localhost') ||
+    host.endsWith('.local')
+  ) return false;
+
+  const words = parseIPv6Host(host);
+  if (words) {
+    if (
+      (words.slice(0, 7).every(word => word === 0) && words[7] <= 1) ||
+      (words[0] & 0xffc0) === 0xfe80 || (words[0] & 0xfe00) === 0xfc00
+    ) return false;
+    if (words.slice(0, 5).every(word => word === 0) && words[5] === 0xffff) {
+      return !isLocalIPv4(words[6] >> 8, words[6] & 255);
+    }
+  }
+
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    const octets = host.split('.').map(Number);
+    if (octets.every(octet => octet <= 255)) {
+      if (isLocalIPv4(octets[0], octets[1])) return false;
+    }
+  }
+
+  return !(host.endsWith('.netlify.app') &&
+    host.slice(0, -'.netlify.app'.length).includes('--'));
+}
 
 /**
  * Checks if a given IANA time zone identifier represents a European region
@@ -124,7 +196,7 @@ function formatConsentCookie(choice, hostname, isSecure) {
  * Browser runtime execution
  */
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-  (function initRsaAnalytics() {
+  (function () {
     // 1. Read data-ga-id from current script tag
     let gaId = null;
     const currentScript =
@@ -133,58 +205,78 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       gaId = currentScript.getAttribute('data-ga-id');
     }
 
-    // Initialize dataLayer and gtag function
-    window.dataLayer = window.dataLayer || [];
-    function gtag() {
-      window.dataLayer.push(arguments);
-    }
-    window.gtag = window.gtag || gtag;
-
-    // 2. Consent Mode v2 defaults in required order:
-    // (a) Denied for all EEA countries + GB + CH with 500ms wait_for_update
-    gtag('consent', 'default', {
-      analytics_storage: 'denied',
-      ad_storage: 'denied',
-      ad_user_data: 'denied',
-      ad_personalization: 'denied',
-      region: EEA_REGIONS,
-      wait_for_update: 500
-    });
-
-    // (b) Granted for all other regions (Google evaluates region by visitor IP)
-    gtag('consent', 'default', {
-      analytics_storage: 'granted',
-      ad_storage: 'denied',
-      ad_user_data: 'denied',
-      ad_personalization: 'denied'
-    });
-
-    // 3. Apply stored choice on every page load
+    const hostname = window.location.hostname;
+    const host = hostname.trim().toLowerCase().replace(/\.$/, '');
+    const allowedHosts = currentScript ? currentScript.getAttribute('data-ga-hosts') : null;
+    const analyticsEnabled = isAnalyticsHost(hostname, window.location.protocol) &&
+      (allowedHosts === null || allowedHosts.split(',').some(function (entry) {
+        const allowed = entry.trim().toLowerCase().replace(/\.$/, '');
+        return allowed.startsWith('*.')
+          ? allowed.length > 2 && host.endsWith(allowed.slice(1))
+          : allowed !== '' && host === allowed;
+      }));
     const storedChoice = parseConsentCookie(document.cookie);
-    if (storedChoice === 'granted' || storedChoice === 'denied') {
-      gtag('consent', 'update', {
-        analytics_storage: storedChoice
+    let gtag;
+
+    (function initRsaAnalytics() {
+      if (!analyticsEnabled) {
+        console.info(`rsa-analytics: GA4 skipped on ${hostname} (not a production host)`);
+        return;
+      }
+
+      // Initialize dataLayer and gtag function
+      window.dataLayer = window.dataLayer || [];
+      gtag = function () {
+        window.dataLayer.push(arguments);
+      };
+      window.gtag = window.gtag || gtag;
+
+      // 2. Consent Mode v2 defaults in required order:
+      // (a) Denied for all EEA countries + GB + CH with 500ms wait_for_update
+      gtag('consent', 'default', {
+        analytics_storage: 'denied',
+        ad_storage: 'denied',
+        ad_user_data: 'denied',
+        ad_personalization: 'denied',
+        region: EEA_REGIONS,
+        wait_for_update: 500
       });
-    }
 
-    // 4. Asynchronously load Google Tag Manager gtag.js script and configure
-    if (gaId) {
-      const gtmScript = document.createElement('script');
-      gtmScript.async = true;
-      gtmScript.src =
-        'https://www.googletagmanager.com/gtag/js?id=' + encodeURIComponent(gaId);
-      document.head.appendChild(gtmScript);
+      // (b) Granted for all other regions (Google evaluates region by visitor IP)
+      gtag('consent', 'default', {
+        analytics_storage: 'granted',
+        ad_storage: 'denied',
+        ad_user_data: 'denied',
+        ad_personalization: 'denied'
+      });
 
-      gtag('js', new Date());
-      gtag('config', gaId, { cookie_domain: 'auto' });
-    } else {
-      console.warn(
-        'rsa-analytics: No data-ga-id attribute found on the script tag. GA4 initialization skipped.'
-      );
-    }
+      // 3. Apply stored choice on every page load
+      if (storedChoice === 'granted' || storedChoice === 'denied') {
+        gtag('consent', 'update', {
+          analytics_storage: storedChoice
+        });
+      }
+
+      // 4. Asynchronously load Google Tag Manager gtag.js script and configure
+      if (gaId) {
+        const gtmScript = document.createElement('script');
+        gtmScript.async = true;
+        gtmScript.src =
+          'https://www.googletagmanager.com/gtag/js?id=' + encodeURIComponent(gaId);
+        document.head.appendChild(gtmScript);
+
+        gtag('js', new Date());
+        gtag('config', gaId, { cookie_domain: 'auto' });
+      } else {
+        console.warn(
+          'rsa-analytics: No data-ga-id attribute found on the script tag. GA4 initialization skipped.'
+        );
+      }
+    })();
 
     // Helper: Persist consent choice in cookie and update gtag
     function setConsentChoice(choice) {
+      if (!analyticsEnabled) return;
       const isSecure = window.location.protocol === 'https:';
       document.cookie = formatConsentCookie(
         choice,
@@ -338,6 +430,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     EEA_REGIONS,
+    isAnalyticsHost,
     isEuropeanTimeZone,
     shouldShowBanner,
     getCookieDomain,

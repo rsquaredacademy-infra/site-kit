@@ -2,7 +2,7 @@
 
 Shared analytics, consent, and funnel toolkit for [Rsquared Academy](https://rsquaredacademy.com) websites and [Aravind Hebbali](https://aravindhebbali.com) web properties.
 
-**Version:** `v1.3.0` (Phase A: GA4 + region-based Consent Mode v2 · Phase B: Zoho Campaigns email sign-up · eBook margin box + A/B sticky bar)
+**Version:** `v1.4.0` (Phase A: GA4 + region-based Consent Mode v2 · Phase B: Zoho Campaigns email sign-up · eBook margin box + A/B sticky bar · analytics host gate)
 
 ---
 
@@ -169,6 +169,67 @@ Pages that inject containers after load can call `window.RsaSignup.init()`; alre
 4. **Opt-Out Link:**
    - Clicking any element with `data-rsa-analytics-optout` (such as in the footer or on the privacy page) immediately revokes consent (`analytics_storage: 'denied'`), updates the cookie to `denied`, and displays an accessible toast confirmation.
 
+### Host gate (v1.4.0)
+
+`rsa-analytics.js` skips GA4 on empty hostnames, `file:` URLs, `localhost` and
+`*.localhost`, `127.0.0.0/8`, all of `0.0.0.0/8`, `*.local`, private IPv4
+networks (`10/8`, `172.16/12`, `192.168/16`), IPv6 loopback (`::1`), unspecified
+(`::`), link-local (`fe80::/10`), unique-local (`fc00::/7`), IPv4-mapped IPv6
+addresses whose IPv4 part matches those IPv4 deny rules, and Netlify hosts containing `--`
+before `.netlify.app` (deploy previews and branch deploys). The exported pure
+helper `isAnalyticsHost(hostname, protocol)` checks these rules. Host matching is
+case-insensitive and ignores a trailing DNS dot. All other hosts are eligible,
+including production `<site>.netlify.app` domains. IPv6 accepts compressed and
+expanded spellings, with or without brackets, and ignores zone IDs (`%eth0`).
+Public IPv6, including documentation addresses such as `2001:db8::1`, stays eligible.
+
+Unknown hosts **fail open by design**: any host not in the deny rules is treated as production,
+because production domains need no configuration. Sites that want a strict allow-list
+should set `data-ga-hosts` as described below.
+
+Optionally restrict eligible hosts with a comma-separated `data-ga-hosts` attribute:
+
+```html
+<script src="/site-kit/rsa-analytics.js" data-ga-id="G-2QSPEL5WM6"
+        data-ga-hosts="rsquaredacademy.com,*.rsquaredacademy.com" async></script>
+```
+
+Entries match an exact hostname or, with `*.`, subdomains at any depth (the root
+host needs its own entry). Whitespace around entries is ignored. A present but
+empty list skips every host. The attribute cannot override the exclusions above.
+
+On a skipped host, the loader defines no `gtag`, initializes no `dataLayer`, loads
+no `gtag.js`, and writes no consent cookie, including after UI interactions. It
+logs one `console.info` line: `rsa-analytics: GA4 skipped on <host> (not a production host)`.
+The banner still follows the existing time-zone and stored-choice rules; Accept,
+Decline, Escape, and the opt-out toast remain available for previewing the UI.
+
+#### Manual Host gate checks
+
+1. From the repository root, run `python -m http.server 8000 --bind 127.0.0.1`
+   or `npx serve -l 8000`. Open `http://localhost:8000/test/demo.html`.
+2. Open browser DevTools. In Console, enable Info messages; in Network, disable
+   cache and filter for `gtag/js`. Clear both panels and reload. Expect exactly
+   `rsa-analytics: GA4 skipped on localhost (not a production host)` and no
+   `gtag/js` request. The banner can still appear in a European time zone.
+3. In `test/demo.html`, add `data-ga-hosts="localhost"` to the existing analytics
+   script tag, save, and reload. Expect the same skip line and no request: the
+   allow-list cannot override a denied host.
+4. To exercise an eligible hostname while serving the same local files, temporarily
+   add `127.0.0.1 sitekit.example` to your hosts file (on Windows, edit
+   `C:\Windows\System32\drivers\etc\hosts` as administrator; on macOS/Linux,
+   `/etc/hosts`). Open `http://sitekit.example:8000/test/demo.html`.
+5. Replace the attribute with `data-ga-hosts="other.example"`, save, clear the
+   DevTools panels, and reload. Expect
+   `rsa-analytics: GA4 skipped on sitekit.example (not a production host)` and no
+   `gtag/js` request. Replace it with `data-ga-hosts="sitekit.example"`, save,
+   clear the panels, and reload. Expect a request to
+   `https://www.googletagmanager.com/gtag/js?id=G-DUMMY12345` and no skip line.
+   The demo uses a dummy measurement ID; request insertion is the check.
+6. Remove `data-ga-hosts` and reload the alias: it remains eligible without
+   configuration. Remove the temporary hosts-file entry, restore the demo script
+   tag, and stop the server with Ctrl+C.
+
 ---
 
 ## 4. Brand Measurement IDs
@@ -272,6 +333,7 @@ The test suite validates:
 - Time zone to banner decision logic (`Europe/*`, Atlantic islands, overseas).
 - Root domain derivation (`blog.rsquaredacademy.com` &rarr; `.rsquaredacademy.com`, `localhost` &rarr; none).
 - Cookie parsing, formatting, and expiration.
+- Host exclusions and allowed-host boundaries on HTTP/HTTPS, `file:` URLs, `data-ga-hosts`, skipped-host UI interactions without GA4 or cookie writes, and production consent commands.
 - v1.3.0 sign-up helpers: `assignVariant`, stored-variant reuse/invalid values, throwing storage, the consent-region `none` rule, `buildSignupBody` with and without `variant` (without = byte-identical to v1.2.0), 30-day dismissal arithmetic, and `pastScrollThreshold` (including short pages).
 
 ### Check Node.js Headless Loading
