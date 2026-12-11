@@ -2,7 +2,7 @@
 
 Shared analytics, consent, and funnel toolkit for [Rsquared Academy](https://rsquaredacademy.com) websites and [Aravind Hebbali](https://aravindhebbali.com) web properties.
 
-**Version:** `v1.3.0` (Phase A: GA4 + region-based Consent Mode v2 · Phase B: Zoho Campaigns email sign-up · eBook margin box + A/B sticky bar)
+**Version:** `v1.4.0` (Phase A: GA4 + region-based Consent Mode v2 · Phase B: Zoho Campaigns email sign-up · eBook margin box + A/B sticky bar · analytics host gate)
 
 ---
 
@@ -169,6 +169,33 @@ Pages that inject containers after load can call `window.RsaSignup.init()`; alre
 4. **Opt-Out Link:**
    - Clicking any element with `data-rsa-analytics-optout` (such as in the footer or on the privacy page) immediately revokes consent (`analytics_storage: 'denied'`), updates the cookie to `denied`, and displays an accessible toast confirmation.
 
+### Host gate (v1.4.0)
+
+`rsa-analytics.js` skips GA4 on empty hostnames, `file:` URLs, `localhost` and
+`*.localhost`, `127.0.0.0/8`, `0.0.0.0`, `::1` / `[::1]`, `*.local`, private IPv4
+networks (`10/8`, `172.16/12`, `192.168/16`), and Netlify hosts containing `--`
+before `.netlify.app` (deploy previews and branch deploys). The exported pure
+helper `isAnalyticsHost(hostname, protocol)` checks these rules. Host matching is
+case-insensitive and ignores a trailing DNS dot. All other hosts are eligible,
+including production `<site>.netlify.app` domains; no production allow-list is required.
+
+Optionally restrict eligible hosts with a comma-separated `data-ga-hosts` attribute:
+
+```html
+<script src="/site-kit/rsa-analytics.js" data-ga-id="G-2QSPEL5WM6"
+        data-ga-hosts="rsquaredacademy.com,*.rsquaredacademy.com" async></script>
+```
+
+Entries match an exact hostname or, with `*.`, subdomains at any depth (the root
+host needs its own entry). Whitespace around entries is ignored. A present but
+empty list skips every host. The attribute cannot override the exclusions above.
+
+On a skipped host, the loader defines no `gtag`, initializes no `dataLayer`, loads
+no `gtag.js`, and writes no consent cookie, including after UI interactions. It
+logs one `console.info` line: `rsa-analytics: GA4 skipped on <host> (not a production host)`.
+The banner still follows the existing time-zone and stored-choice rules; Accept,
+Decline, Escape, and the opt-out toast remain available for previewing the UI.
+
 ---
 
 ## 4. Brand Measurement IDs
@@ -272,6 +299,7 @@ The test suite validates:
 - Time zone to banner decision logic (`Europe/*`, Atlantic islands, overseas).
 - Root domain derivation (`blog.rsquaredacademy.com` &rarr; `.rsquaredacademy.com`, `localhost` &rarr; none).
 - Cookie parsing, formatting, and expiration.
+- Host exclusions and allowed-host boundaries on HTTP/HTTPS, `file:` URLs, `data-ga-hosts`, skipped-host UI interactions without GA4 or cookie writes, and production consent commands.
 - v1.3.0 sign-up helpers: `assignVariant`, stored-variant reuse/invalid values, throwing storage, the consent-region `none` rule, `buildSignupBody` with and without `variant` (without = byte-identical to v1.2.0), 30-day dismissal arithmetic, and `pastScrollThreshold` (including short pages).
 
 ### Check Node.js Headless Loading
